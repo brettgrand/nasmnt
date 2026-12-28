@@ -1,0 +1,375 @@
+#! /bin/bash
+
+NAS_PATH=$HOME/mnt/nas
+NAS_SERVER=localhost
+CREDS_PATH=$NAS_PATH/.nascreds
+USERID=$USER
+GROUPID=$(id -ng "$USER")
+DO_ALL=
+DO_LIST=
+DO_UNMOUNT=
+VERBOSE=
+OVERRIDES_FILE=$HOME/.nasmnt
+NAS_TARGETS=()
+MNT_OPTS=defaults,nodev,mfsymlinks,vers=default
+
+CALLED=$(basename "$0")
+if [ "$CALLED" == "nasumnt" ] || [ "$CALLED" == "nasunmount" ]; then
+    OPT_DO_UNMOUNT=1
+else
+    OPT_DO_UNMOUNT=
+fi
+
+USAGE="nasmnt: un/mount nas cifs mounts
+   nasmnt OPTIONS MNTPOINT MNTPOINT
+   -U  unmount
+       Unmount any specified mounted nas points, or all of them with -a
+   -l list
+       List the currently mounted nas points, this will override any other option
+   -p path
+       NAS mount directory override, default is \$HOME/mnt/nas
+   -a all
+       Mount all directories listed in nas path, or unmount all currently mounted,
+       this will override any directories specified as arguments
+   -c credentials
+       Credentials path, default is \$HOME/mnt/nas/.nascreds
+   -u uid
+       User to own, default is \$USER
+   -g gid
+       Group to own, default is \$USER primary group
+   -s server
+      Server to connect to, default is $NAS_SERVER
+   -f overrides file
+      File to read variable overrides file, default is \$HOME/.nasmnt
+      Any other options on command line will take precedence
+   -o Mount options
+      Options to pass to mount.  If an fstab entry exists this will be appended
+      to whatever is specified there.  If no entry then this is applied directly.
+      Note that uid,gid,credentials will always be appended to this and should not
+      be specified.
+      This replaces the default options, $MNT_OPTS
+   -v verbose
+      Increase verbosity
+
+Utility for facilitating CIFS mounts from a user, originally to make it easy to
+connect to a home NAS.
+
+Specify a parent directory for the various mount points and a server.
+
+Also need a path to a credentials file as it's too blatantly insecure to put that
+all in the mount call.
+
+An overrides file can be pointed at to pre-populate some fields. For simplicity
+it is just KEY=VALUE as if it was being sourced in bash (because it is).  The
+command line options will override the overrides.
+
+Yes this can be done in /etc/fstab and that is where it should be done for system
+mounts, but it was a bit cumbersome for individual users since you'd have to sudo
+the mount anyway.
+
+The assumption is that the trailing directory path is the same as the NAS device,
+but it will parse out /etc/fstab looking for specific entries.  The simplest way
+to configure this would be in /etc/fstab:
+//SERVER/SHARE  /home/USER/mnt/nas/SHARE  cifs  noauto,iocharset=utf8  0  0
+and then this utility will append the mount options, user and credentials.
+
+The mount point must be under the NAS mount directory (see -p), and SERVER must
+match the server name used here (see -s).  Write any spaces as \040.
+"
+
+# default to list
+if [[ -z "$1" ]]; then
+    DO_LIST=1
+fi
+
+OPT_DO_ALL=
+OPT_NAS_PATH=
+OPT_CREDS_PATH=
+OPT_DO_LIST=
+OPT_USERID=
+OPT_GROUPID=
+OPT_NAS_SERVER=
+OPT_OVERRIDES_FILE=
+OPT_VERBOSE=
+OPT_MNT_OPTS=
+while getopts ":lUp:ac:u:g:s:hvf:o:" opt; do
+  case ${opt} in
+    a)
+      OPT_DO_ALL=1
+      ;;
+    U)
+      OPT_DO_UNMOUNT=1
+      ;;
+    p)
+      OPT_NAS_PATH=$OPTARG
+      ;;
+    c)
+      OPT_CREDS_PATH=$OPTARG
+      ;;
+    l)
+      OPT_DO_LIST=1
+      ;;
+    u)
+      OPT_USERID=$OPTARG
+      ;;
+    g)
+      OPT_GROUPID=$OPTARG
+      ;;
+    s)
+      OPT_NAS_SERVER=$OPTARG
+      ;;
+    f)
+      OPT_OVERRIDES_FILE=$OPTARG
+      ;;
+    o)
+      OPT_MNT_OPTS=$OPTARG
+      ;;
+    h)
+      echo "$USAGE"
+      exit 0
+      ;;
+    v)
+      OPT_VERBOSE=1
+      ;;
+    :)
+      echo "Option -${OPTARG} requires an argument"
+      exit 1
+      ;;
+    ?)
+      echo "Invalid option: -${OPTARG}."
+      exit 1
+      ;;
+  esac
+done
+
+shift $((OPTIND - 1))
+NAS_TARGETS=("$@")
+
+if [[ -n "$OPT_VERBOSE" ]]; then
+echo "$CALLED: beginning run
+command line options:
+  path      = $OPT_NAS_PATH
+  server    = $OPT_NAS_SERVER
+  creds     = $OPT_CREDS_PATH
+  list      = $OPT_DO_LIST
+  all       = $OPT_DO_ALL
+  unmount   = $OPT_DO_UNMOUNT
+  user      = $OPT_USERID
+  group     = $OPT_GROUPID
+  overrides = $OPT_OVERRIDES_FILE
+  verbose   = $OPT_VERBOSE
+  targets   = ${NAS_TARGETS[*]}
+  mnt opts  = $OPT_MNT_OPTS
+"
+fi
+
+if [[ -n "$OPT_OVERRIDES_FILE" && -e "$OPT_OVERRIDES_FILE" && -r "$OPT_OVERRIDES_FILE" ]]; then
+  OVERRIDES_FILE="$OPT_OVERRIDES_FILE"
+fi
+
+if [[ -e "$OVERRIDES_FILE" && -r "$OVERRIDES_FILE" ]]; then
+    if [[ -n "$OPT_VERBOSE" ]]; then
+        echo "sourcing overrides from $OVERRIDES_FILE"
+    fi
+    . "$OVERRIDES_FILE"
+fi
+
+if [[ -n "$OPT_NAS_PATH" ]]; then
+    NAS_PATH="$OPT_NAS_PATH"
+fi
+if [[ -n "$OPT_NAS_SERVER" ]]; then
+    NAS_SERVER="$OPT_NAS_SERVER"
+fi
+if [[ -n "$OPT_CREDS_PATH" ]]; then
+    CREDS_PATH="$OPT_CREDS_PATH"
+fi
+if [[ -n "$OPT_DO_LIST" ]]; then
+    DO_LIST=$OPT_DO_LIST
+fi
+if [[ -n "$OPT_DO_ALL" ]]; then
+    DO_ALL=$OPT_DO_ALL
+fi
+if [[ -n "$OPT_DO_UNMOUNT" ]]; then
+    DO_UNMOUNT=$OPT_DO_UNMOUNT
+fi
+if [[ -n "$OPT_USERID" ]]; then
+    USERID=$OPT_USERID
+fi
+if [[ -n "$OPT_GROUPID" ]]; then
+    GROUPID=$OPT_GROUPID
+fi
+if [[ -n "$OPT_MNT_OPTS" ]]; then
+    MNT_OPTS=$OPT_MNT_OPTS
+fi
+if [[ -n "$OPT_VERBOSE" ]]; then
+    VERBOSE=1
+fi
+
+# a trailing slash would break the path comparisons below
+NAS_PATH="${NAS_PATH%/}"
+
+# set on any failure, but keep going with the remaining targets
+RC=0
+TMP_TARGETS=()
+for i in "${NAS_TARGETS[@]}"; do
+    if [[ "${i::1}" == "/" ]]; then
+        if [[ "$i" == "$NAS_PATH/"* && -d "$i" ]]; then
+             TMP_TARGETS+=("${i%/}")
+             if [[ -n "$VERBOSE" ]]; then
+                 echo "absolute path $i added to list of targets"
+             fi
+        else
+            echo "$i is not a directory under $NAS_PATH, skipping" >&2
+            RC=1
+        fi
+    else
+        t="${NAS_PATH}/$i"
+        if [[ -d "$t" ]]; then
+            TMP_TARGETS+=("$t")
+            if [[ -n "$VERBOSE" ]]; then
+                echo "$t added to list of targets"
+            fi
+        else
+            echo "$i is not a directory under $NAS_PATH, skipping" >&2
+            RC=1
+        fi
+    fi
+done
+NAS_TARGETS=("${TMP_TARGETS[@]}")
+
+if [[ -n "$VERBOSE" ]]; then
+echo "final options:
+  path      = $NAS_PATH
+  server    = $NAS_SERVER
+  creds     = $CREDS_PATH
+  overrides = $OVERRIDES_FILE
+  list      = $DO_LIST
+  all       = $DO_ALL
+  unmount   = $DO_UNMOUNT
+  user      = $USERID
+  group     = $GROUPID
+  targets   = ${NAS_TARGETS[*]}
+"
+fi
+
+
+# /proc/mounts and /etc/fstab escape whitespace and backslashes as octal
+unescape() {
+    local s=$1
+    s=${s//\\040/ }
+    s=${s//\\011/$'\t'}
+    s=${s//\\134/\\}
+    printf '%s' "$s"
+}
+
+NAS_MOUNTED=()
+# could also do `mount -l -t cifs` but we have to parse either way so might
+# as well get it from the horses mouth
+while read -r dev mnt type _; do
+    [[ "$type" == "cifs" ]] || continue
+    dev=$(unescape "$dev")
+    mnt=$(unescape "$mnt")
+    if [[ "$dev" == "//$NAS_SERVER/"* && "$mnt" == "$NAS_PATH/"* ]]; then
+        NAS_MOUNTED+=("$mnt")
+    fi
+done < /proc/mounts
+
+if [[ -n "$DO_LIST" ]]; then
+    for i in "${NAS_MOUNTED[@]}"; do
+        echo "$i"
+    done
+    exit 0
+else
+    if [[ ${#NAS_MOUNTED[@]} -gt 0 && -n "$VERBOSE" ]]; then
+        echo "found mounted nas points: ${NAS_MOUNTED[*]}"
+    fi
+fi
+
+if [[ -n "$DO_UNMOUNT" ]]; then
+    TARGETS=()
+    if [[ -n "$DO_ALL" ]]; then
+        TARGETS=("${NAS_MOUNTED[@]}")
+    elif [[ $# -eq 0 ]]; then
+        echo "nothing to unmount, specify a mount point or -a for all" >&2
+        exit 1
+    else
+        TARGETS=("${NAS_TARGETS[@]}")
+    fi
+    for i in "${TARGETS[@]}"; do
+        if [[ -n "$VERBOSE" ]]; then
+            echo "unmounting $i"
+        fi
+        sudo umount "$i" || RC=1
+    done
+    exit $RC
+fi
+
+if [[ ! -e "$CREDS_PATH" || ! -r "$CREDS_PATH" ]]; then
+    echo "credential file not available at $CREDS_PATH...exiting"
+    exit 1
+fi
+
+declare -A FSTAB_MOUNTS
+while read -r dev mnt type _; do
+    [[ "$type" == "cifs" ]] || continue
+    dev=$(unescape "$dev")
+    mnt=$(unescape "$mnt")
+    if [[ "$dev" == "//$NAS_SERVER/"* && "$mnt" == "$NAS_PATH/"* ]]; then
+        FSTAB_MOUNTS["$dev"]="$mnt"
+    fi
+done < /etc/fstab
+
+if [[ -n "$VERBOSE" ]]; then
+    for k in "${!FSTAB_MOUNTS[@]}"; do
+       echo "found fstab entry at $k ${FSTAB_MOUNTS[$k]}"
+    done
+fi
+
+MNT_OPTIONS="$MNT_OPTS,uid=$USERID,gid=$GROUPID,credentials=$CREDS_PATH"
+TARGETS=()
+if [[ -n "$DO_ALL" ]]; then
+    TARGETS=("$NAS_PATH"/*)
+else
+    TARGETS=("${NAS_TARGETS[@]}")
+fi
+
+for t in "${TARGETS[@]}"; do
+    # an empty nas path leaves the glob unexpanded, also skips stray files
+    [[ -d "$t" ]] || continue
+    # are we already mounted?
+    IS_MOUNTED=
+    for m in "${NAS_MOUNTED[@]}"; do
+       if [[ "$m" == "$t" ]]; then
+           IS_MOUNTED=1
+           if [[ -n "$VERBOSE" ]]; then
+              echo "mount target $t is already mounted...skipping"
+           fi
+           break
+       fi
+    done
+    if [[ -n "$IS_MOUNTED" ]]; then
+        continue
+    fi
+    # get the associated server path
+    SERVER_PATH=
+    for k in "${!FSTAB_MOUNTS[@]}"; do
+        if [[ "${FSTAB_MOUNTS[$k]}" == "$t" ]]; then
+            SERVER_PATH="$k"
+            if [[ -n "$VERBOSE" ]]; then
+                echo "found matching fstab entry for $t, mounting direct"
+            fi
+            sudo mount -o "$MNT_OPTIONS" "$t" || RC=1
+            break
+        fi
+    done
+    # if empty here then we didnt find an fstab entry, try appending
+    if [[ -z "$SERVER_PATH" ]]; then
+        SERVER_PATH="//${NAS_SERVER}/${t##*/}"
+        if [[ -n "$VERBOSE" ]]; then
+            echo "no matching fstab entry for $t so attempting $SERVER_PATH"
+        fi
+        sudo mount -t cifs -o "$MNT_OPTIONS" "$SERVER_PATH" "$t" || RC=1
+    fi
+done
+
+exit $RC
